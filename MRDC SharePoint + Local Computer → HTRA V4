@@ -1,0 +1,2961 @@
+// ==UserScript==
+// @name         MRDC SharePoint + Local Computer → HTRA V4
+// @namespace    mrdc.integration
+// @version      4.0.0
+// @description  SharePoint and local PDF bulk upload with automatic compression
+// @match        https://www.mrdc-htra.com/*
+// @grant        GM_xmlhttpRequest
+// @grant        GM_registerMenuCommand
+// @grant        unsafeWindow
+// @connect      mrdcca.sharepoint.com
+// @run-at       document-idle
+// @noframes
+// ==/UserScript==
+
+(() => {
+    'use strict';
+
+    // =====================================================
+    // CONFIGURATION
+    // =====================================================
+
+    const CONFIG = {
+        SP: 'https://mrdcca.sharepoint.com',
+        SITE: '/sites/OperationsMaintenance',
+        LIBRARY: '/sites/OperationsMaintenance/Documents',
+
+        DEFAULT_STRUCTURE: '',
+
+        MAX_SIZE: 4000000,
+        TARGET_SIZE: 3700000,
+
+        PAGE_SIZE: 200,
+        SEARCH_LIMIT: 2000,
+
+        UPLOAD_TIMEOUT: 90000,
+
+        WIDTH: 550,
+        HEIGHT: 720,
+
+        MIN_WIDTH: 340,
+        MIN_HEIGHT: 280,
+
+        STORAGE_KEY: 'MRDC_WINDOW_V31',
+
+        PDF_BASE:
+            'https://cdn.jsdelivr.net/npm/pdfjs-dist@5.4.624/'
+    };
+
+    const SITE = CONFIG.SP + CONFIG.SITE;
+
+    let panel = null;
+    let rows = [];
+    let logs = [];
+
+    let running = false;
+    let searching = false;
+    let stopped = false;
+    let maximized = false;
+
+    let previousGeometry = null;
+    let activeRequest = null;
+    let destination = null;
+    let librariesCache = null;
+
+    const sleep = ms =>
+        new Promise(resolve => setTimeout(resolve, ms));
+
+    const mb = bytes =>
+        (Number(bytes) / 1000000).toFixed(2) + ' MB';
+
+    const $ = id =>
+        panel?.querySelector(`[data-id="${id}"]`);
+
+    const quote = s =>
+        "'" + String(s).replace(/'/g, "''") + "'";
+
+    const titleOf = name =>
+        String(name)
+            .replace(/\.pdf$/i, '')
+            .replace(/_/g, ' ')
+            .trim();
+
+    function normalize(value) {
+
+        return String(value || '')
+            .toLowerCase()
+            .replace(/\s*\([\d.,]+\s*(mb|kb|bytes)\)\s*$/i, '')
+            .replace(/\.pdf$/i, '')
+            .replace(/(?:[ _-]+|\s*\()(?:compressed|under[ _-]*4[ _-]*mb|4[ _-]*mb)\)?$/i, '')
+            .replace(/[_–—-]/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+    }
+
+    // =====================================================
+    // LOGS AND STATUS
+    // =====================================================
+
+    function status(message) {
+
+        if ($('status')) {
+            $('status').textContent = message;
+        }
+    }
+
+    function log(message) {
+
+        const text =
+            new Date().toLocaleTimeString() +
+            ' | ' +
+            message;
+
+        logs.push(text);
+
+        console.log('[MRDC V4]', message);
+
+        if ($('log')) {
+
+            $('log').textContent = logs.join('\n');
+
+            $('log').scrollTop =
+                $('log').scrollHeight;
+        }
+    }
+
+    function saveReport() {
+
+        const blob = new Blob(
+            [logs.join('\n')],
+            { type: 'text/plain;charset=utf-8' }
+        );
+
+        const url = URL.createObjectURL(blob);
+
+        const link = document.createElement('a');
+
+        link.href = url;
+
+        link.download =
+            'MRDC_Upload_Report_' +
+            Date.now() +
+            '.txt';
+
+        link.click();
+
+        setTimeout(
+            () => URL.revokeObjectURL(url),
+            1000
+        );
+    }
+
+    // =====================================================
+    // WINDOW SIZE AND POSITION
+    // =====================================================
+
+    const clamp = (value, min, max) =>
+        Math.max(min, Math.min(max, value));
+
+    function defaultGeometry() {
+
+        const width = Math.min(
+            CONFIG.WIDTH,
+            Math.max(1, innerWidth - 16)
+        );
+
+        const height = Math.min(
+            CONFIG.HEIGHT,
+            Math.max(1, innerHeight - 16)
+        );
+
+        return {
+            left: Math.max(8, innerWidth - width - 25),
+            top: Math.max(8, innerHeight - height - 75),
+            width,
+            height
+        };
+    }
+
+    function getGeometry() {
+
+        const r = panel.getBoundingClientRect();
+
+        return {
+            left: r.left,
+            top: r.top,
+            width: r.width,
+            height: r.height
+        };
+    }
+
+    function applyGeometry(g) {
+
+        const maxW = Math.max(1, innerWidth - 16);
+        const maxH = Math.max(1, innerHeight - 16);
+
+        const width = clamp(
+            g.width,
+            Math.min(CONFIG.MIN_WIDTH, maxW),
+            maxW
+        );
+
+        const height = clamp(
+            g.height,
+            Math.min(CONFIG.MIN_HEIGHT, maxH),
+            maxH
+        );
+
+        const left = clamp(
+            g.left,
+            8,
+            Math.max(8, innerWidth - width - 8)
+        );
+
+        const top = clamp(
+            g.top,
+            8,
+            Math.max(8, innerHeight - height - 8)
+        );
+
+        Object.assign(panel.style, {
+
+            left: left + 'px',
+            top: top + 'px',
+            width: width + 'px',
+            height: height + 'px',
+            right: 'auto',
+            bottom: 'auto'
+        });
+    }
+
+    function saveGeometry() {
+
+        if (
+            !panel ||
+            maximized ||
+            panel.style.display === 'none'
+        ) return;
+
+        try {
+
+            localStorage.setItem(
+                CONFIG.STORAGE_KEY,
+                JSON.stringify(getGeometry())
+            );
+
+        } catch {}
+    }
+
+    function loadGeometry() {
+
+        try {
+
+            const saved = JSON.parse(
+                localStorage.getItem(CONFIG.STORAGE_KEY)
+            );
+
+            if (
+                saved &&
+                ['left', 'top', 'width', 'height']
+                    .every(k => Number.isFinite(saved[k]))
+            ) {
+                return saved;
+            }
+
+        } catch {}
+
+        return defaultGeometry();
+    }
+
+    function resetWindow() {
+
+        maximized = false;
+        previousGeometry = null;
+
+        applyGeometry(defaultGeometry());
+
+        $('maximize').textContent = '□';
+
+        saveGeometry();
+    }
+
+    function maximizeWindow() {
+
+        if (!maximized) {
+
+            previousGeometry = getGeometry();
+
+            maximized = true;
+
+            applyGeometry({
+                left: 8,
+                top: 8,
+                width: innerWidth - 16,
+                height: innerHeight - 16
+            });
+
+            $('maximize').textContent = '❐';
+
+        } else {
+
+            maximized = false;
+
+            applyGeometry(
+                previousGeometry || defaultGeometry()
+            );
+
+            $('maximize').textContent = '□';
+
+            saveGeometry();
+        }
+    }
+
+    function minimizeWindow() {
+
+        saveGeometry();
+
+        panel.style.display = 'none';
+    }
+
+    // =====================================================
+    // DRAG AND RESIZE
+    // =====================================================
+
+    function enableWindowControls() {
+
+        function bindPointer(element, mode) {
+
+            element.addEventListener('pointerdown', e => {
+
+                if (e.button !== 0 || maximized) return;
+
+                if (
+                    mode === 'move' &&
+                    e.target.closest('button')
+                ) return;
+
+                e.preventDefault();
+
+                const initial = getGeometry();
+
+                const x = e.clientX;
+                const y = e.clientY;
+                const id = e.pointerId;
+
+                element.setPointerCapture(id);
+
+                function move(ev) {
+
+                    if (ev.pointerId !== id) return;
+
+                    const dx = ev.clientX - x;
+                    const dy = ev.clientY - y;
+
+                    if (mode === 'move') {
+
+                        applyGeometry({
+                            ...initial,
+                            left: initial.left + dx,
+                            top: initial.top + dy
+                        });
+
+                    } else {
+
+                        applyGeometry({
+
+                            ...initial,
+
+                            width: Math.min(
+                                innerWidth - initial.left - 8,
+                                initial.width + dx
+                            ),
+
+                            height: Math.min(
+                                innerHeight - initial.top - 8,
+                                initial.height + dy
+                            )
+                        });
+                    }
+                }
+
+                function finish(ev) {
+
+                    if (ev.pointerId !== id) return;
+
+                    element.removeEventListener(
+                        'pointermove', move
+                    );
+
+                    element.removeEventListener(
+                        'pointerup', finish
+                    );
+
+                    element.removeEventListener(
+                        'pointercancel', finish
+                    );
+
+                    element.removeEventListener(
+                        'lostpointercapture', finish
+                    );
+
+                    saveGeometry();
+                }
+
+                element.addEventListener('pointermove', move);
+                element.addEventListener('pointerup', finish);
+                element.addEventListener('pointercancel', finish);
+                element.addEventListener('lostpointercapture', finish);
+            });
+        }
+
+        bindPointer($('header'), 'move');
+
+        bindPointer($('resize'), 'resize');
+
+        $('header').addEventListener('dblclick', e => {
+
+            if (!e.target.closest('button')) {
+                maximizeWindow();
+            }
+        });
+
+        window.addEventListener('resize', () => {
+
+            if (!panel || panel.style.display === 'none') {
+                return;
+            }
+
+            if (maximized) {
+
+                applyGeometry({
+                    left: 8,
+                    top: 8,
+                    width: innerWidth - 16,
+                    height: innerHeight - 16
+                });
+
+            } else {
+
+                applyGeometry(getGeometry());
+
+                saveGeometry();
+            }
+        });
+    }
+
+    // =====================================================
+    // SHAREPOINT SEARCH PATTERNS
+    // =====================================================
+
+    function structure(value) {
+
+        const text = String(value || '')
+            .trim()
+            .toUpperCase();
+
+        if (!text) {
+            throw new Error(
+                'Enter a structure code or search term.'
+            );
+        }
+
+        if (text.length > 100 || /["\r\n]/.test(text)) {
+            throw new Error('Invalid search term.');
+        }
+
+        const match = text.match(
+            /^(\d{1,4})[\s_-]*S[\s_-]*([0O]?\d{1,3})([A-Z]?)$/
+        );
+
+        if (!match) {
+
+            const escaped = text.replace(
+                /[.*+?^${}()|[\]\\]/g,
+                '\\$&'
+            );
+
+            return {
+                code: text,
+                terms: [text],
+                pattern: new RegExp(escaped, 'i')
+            };
+        }
+
+        const number = String(
+            Number(match[2].replace(/O/g, '0'))
+        );
+
+        const padded = number.padStart(2, '0');
+
+        const suffix = match[3];
+
+        const variants = [...new Set([
+            padded,
+            padded.replace(/^0/, 'O'),
+            number
+        ])];
+
+        const terms = [...new Set(
+            variants.flatMap(v => [
+                match[1] + '-S' + v + suffix,
+                match[1] + ' S' + v + suffix,
+                match[1] + '_S' + v + suffix,
+                match[1] + 'S' + v + suffix
+            ])
+        )];
+
+        const pattern = new RegExp(
+            '(?:^|[^A-Z0-9])' +
+            match[1] +
+            '[\\s_\\-–—]*S[\\s_\\-–—]*(?:' +
+            variants.join('|') +
+            ')' + suffix +
+            '(?![A-Z0-9])',
+            'i'
+        );
+
+        return {
+
+            code: match[1] + '-S' + padded + suffix,
+
+            terms,
+
+            pattern
+        };
+    }
+
+    // =====================================================
+    // SHAREPOINT CONNECTION
+    // =====================================================
+
+    function allowedPath(raw) {
+
+        const url = new URL(raw);
+
+        if (
+            url.origin !== CONFIG.SP ||
+            url.username ||
+            url.password
+        ) {
+            throw new Error('Unexpected SharePoint origin.');
+        }
+
+        const path = decodeURIComponent(url.pathname);
+
+        if (
+            !path.toLowerCase().startsWith(
+                CONFIG.LIBRARY.toLowerCase() + '/'
+            ) ||
+            !/\.pdf$/i.test(path) ||
+            path.split('/').some(v => v === '..' || v === '.')
+        ) {
+            throw new Error('Invalid SharePoint PDF path.');
+        }
+
+        return path;
+    }
+
+    function request(url, responseType = 'text') {
+
+        if (new URL(url).origin !== CONFIG.SP) {
+
+            return Promise.reject(
+                new Error('Unexpected request origin.')
+            );
+        }
+
+        return new Promise((resolve, reject) => {
+
+            const finish = (callback, result) => {
+
+                activeRequest = null;
+
+                callback(result);
+            };
+
+            activeRequest = GM_xmlhttpRequest({
+
+                method: 'GET',
+
+                url,
+
+                responseType,
+
+                anonymous: false,
+
+                timeout: 120000,
+
+                headers: {
+
+                    Accept: responseType === 'text'
+
+                        ? 'application/json;odata=verbose'
+
+                        : 'application/pdf, application/octet-stream, */*'
+                },
+
+                onload: response => {
+
+                    try {
+
+                        if (
+                            response.finalUrl &&
+                            new URL(response.finalUrl).origin !== CONFIG.SP
+                        ) {
+                            throw new Error(
+                                'Please sign in to SharePoint.'
+                            );
+                        }
+
+                        if (
+                            response.status < 200 ||
+                            response.status >= 300
+                        ) {
+                            throw new Error(
+                                'SharePoint HTTP ' + response.status
+                            );
+                        }
+
+                        finish(resolve, response);
+
+                    } catch (error) {
+
+                        finish(reject, error);
+                    }
+                },
+
+                onerror: () => finish(
+                    reject,
+                    new Error('SharePoint connection failed.')
+                ),
+
+                ontimeout: () => finish(
+                    reject,
+                    new Error('SharePoint timeout.')
+                ),
+
+                onabort: () => finish(
+                    reject,
+                    new Error('Request cancelled.')
+                )
+            });
+        });
+    }
+
+    const arrayOf = value =>
+        Array.isArray(value)
+            ? value
+            : Array.isArray(value?.results)
+                ? value.results
+                : [];
+
+    // =====================================================
+    // SEARCH SHAREPOINT DOCUMENTS
+    // =====================================================
+
+    async function searchSharePoint() {
+
+        if (running || searching) return;
+
+        let spec;
+
+        try {
+
+            spec = structure($('code').value);
+
+        } catch (error) {
+
+            status(error.message);
+
+            return;
+        }
+
+        searching = true;
+        stopped = false;
+
+        // Preserve local files when searching SharePoint.
+
+        rows = rows.filter(item => item.source === 'LOCAL');
+
+        renderRows();
+
+        try {
+
+            const query =
+                'Path:"' + SITE +
+                '/Documents" AND IsDocument:1 AND FileExtension:pdf AND (' +
+                spec.terms.map(v => '"' + v + '"').join(' OR ') +
+                ')';
+
+            const found = new Map();
+
+            let start = 0;
+
+            while (start < CONFIG.SEARCH_LIMIT) {
+
+                if (stopped) break;
+
+                status(
+                    'Searching SharePoint for ' + spec.code
+                );
+
+                const url = new URL(
+                    SITE + '/_api/search/query'
+                );
+
+                url.searchParams.set(
+                    'querytext', quote(query)
+                );
+
+                url.searchParams.set(
+                    'selectproperties',
+                    quote('Path,Filename,Title,Size,LastModifiedTime')
+                );
+
+                url.searchParams.set(
+                    'rowlimit', String(CONFIG.PAGE_SIZE)
+                );
+
+                url.searchParams.set(
+                    'startrow', String(start)
+                );
+
+                url.searchParams.set(
+                    'trimduplicates', 'false'
+                );
+
+                const response = await request(url.href);
+
+                const data = JSON.parse(
+                    response.responseText ?? response.response
+                );
+
+                const result =
+                    (data?.d?.query || data?.d || data)
+                    ?.PrimaryQueryResult
+                    ?.RelevantResults;
+
+                if (!result?.Table) {
+                    throw new Error(
+                        'Invalid SharePoint search response.'
+                    );
+                }
+
+                const items = arrayOf(result.Table.Rows);
+
+                for (const row of items) {
+
+                    const values = Object.fromEntries(
+                        arrayOf(row.Cells).map(
+                            c => [c.Key, c.Value]
+                        )
+                    );
+
+                    try {
+
+                        const path = allowedPath(values.Path);
+
+                        if (!spec.pattern.test(path)) continue;
+
+                        const name = path.split('/').pop();
+
+                        const asBuilt =
+                            /as[ _\-–—]*builts?/i.test(path);
+
+                        found.set(path.toLowerCase(), {
+
+                            name,
+
+                            path,
+
+                            url: values.Path,
+
+                            size: Number(values.Size || 0),
+
+                            title: titleOf(name),
+
+                            selected: asBuilt,
+
+                            source: 'SHAREPOINT',
+
+                            structure: spec.code,
+
+                            result: ''
+                        });
+
+                    } catch {}
+                }
+
+                start += items.length;
+
+                if (
+                    !items.length ||
+                    start >= Number(result.TotalRows)
+                ) break;
+
+                if (
+                    items.length < CONFIG.PAGE_SIZE ||
+                    start >= CONFIG.SEARCH_LIMIT
+                ) {
+
+                    log('WARNING: Partial SharePoint results.');
+
+                    break;
+                }
+            }
+
+            if (stopped) return;
+
+            const sharePointRows = [...found.values()]
+                .sort((a, b) =>
+                    a.name.localeCompare(
+                        b.name,
+                        undefined,
+                        { numeric: true }
+                    )
+                );
+
+            rows.push(...sharePointRows);
+
+            status(
+                sharePointRows.length +
+                ' SharePoint PDFs found.'
+            );
+
+            log(
+                'SHAREPOINT: ' +
+                sharePointRows.length +
+                ' PDFs found for ' +
+                spec.code
+            );
+
+        } catch (error) {
+
+            status(error.message);
+
+            log('SEARCH ERROR: ' + error.message);
+
+        } finally {
+
+            searching = false;
+
+            renderRows();
+        }
+    }
+
+    // =====================================================
+    // LOCAL COMPUTER FILES - NEW V4
+    // =====================================================
+
+    function addLocalFiles(fileList) {
+
+        if (running || searching) return;
+
+        const files = Array.from(fileList || []);
+
+        let added = 0;
+        let rejected = 0;
+
+        for (const file of files) {
+
+            if (!/\.pdf$/i.test(file.name)) {
+
+                log(
+                    'REJECTED: ' +
+                    file.name +
+                    ' — Only PDF files are supported.'
+                );
+
+                rejected++;
+
+                continue;
+            }
+
+            if (!file.size) {
+
+                log(
+                    'REJECTED: ' +
+                    file.name +
+                    ' — Empty file.'
+                );
+
+                rejected++;
+
+                continue;
+            }
+
+            const alreadyAdded = rows.some(item =>
+
+                item.source === 'LOCAL' &&
+
+                item.name === file.name &&
+
+                item.size === file.size &&
+
+                item.local?.lastModified === file.lastModified
+            );
+
+            if (alreadyAdded) {
+
+                log(
+                    'DUPLICATE LOCAL SELECTION: ' +
+                    file.name
+                );
+
+                rejected++;
+
+                continue;
+            }
+
+            rows.push({
+
+                name: file.name,
+
+                title: titleOf(file.name),
+
+                size: file.size,
+
+                local: file,
+
+                source: 'LOCAL',
+
+                selected: true,
+
+                result: ''
+            });
+
+            added++;
+        }
+
+        log(
+            'LOCAL COMPUTER: ' +
+            added +
+            ' PDFs added. Rejected: ' +
+            rejected
+        );
+
+        status(
+            added +
+            ' local PDFs added to the upload queue.'
+        );
+
+        renderRows();
+    }
+
+    function setupLocalUpload() {
+
+        const dropZone = $('dropzone');
+
+        const fileInput = $('local');
+
+        $('browse').onclick = () => {
+
+            if (running || searching) return;
+
+            fileInput.click();
+        };
+
+        fileInput.onchange = () => {
+
+            addLocalFiles(fileInput.files);
+
+            fileInput.value = '';
+        };
+
+        dropZone.addEventListener('dragover', e => {
+
+            e.preventDefault();
+
+            e.stopPropagation();
+
+            if (running || searching) return;
+
+            dropZone.classList.add('drag-active');
+
+            e.dataTransfer.dropEffect = 'copy';
+        });
+
+        dropZone.addEventListener('dragleave', e => {
+
+            e.preventDefault();
+
+            dropZone.classList.remove('drag-active');
+        });
+
+        dropZone.addEventListener('drop', e => {
+
+            e.preventDefault();
+
+            e.stopPropagation();
+
+            dropZone.classList.remove('drag-active');
+
+            if (running || searching) return;
+
+            addLocalFiles(e.dataTransfer.files);
+        });
+
+        $('clearLocal').onclick = () => {
+
+            if (running || searching) return;
+
+            rows = rows.filter(
+                item => item.source !== 'LOCAL'
+            );
+
+            fileInput.value = '';
+
+            renderRows();
+
+            status('Local files removed from queue.');
+
+            log('Local file selection cleared.');
+        };
+    }
+
+    // =====================================================
+    // DOWNLOAD SHAREPOINT PDF
+    // =====================================================
+
+    async function download(item) {
+
+        const path = allowedPath(item.url);
+
+        if (path !== item.path) {
+            throw new Error('File path changed.');
+        }
+
+        const encoded = encodeURIComponent(
+            quote(path)
+        ).replace(/'/g, '%27');
+
+        const url =
+            SITE +
+            '/_api/web/GetFileByServerRelativePath(decodedUrl=' +
+            encoded +
+            ')/$value';
+
+        const response = await request(
+            url,
+            'arraybuffer'
+        );
+
+        return new File(
+            [response.response],
+            item.name,
+            { type: 'application/pdf' }
+        );
+    }
+
+    async function validPDF(file) {
+
+        if (
+            !file.size ||
+            !/\.pdf$/i.test(file.name)
+        ) return false;
+
+        return new TextDecoder()
+            .decode(
+                await file.slice(0, 1024).arrayBuffer()
+            )
+            .includes('%PDF-');
+    }
+
+    // =====================================================
+    // HTRA AS-BUILTS SECTION
+    // =====================================================
+
+    function section() {
+
+        const matches = [
+            ...document.querySelectorAll('summary')
+        ].filter(element =>
+            /add an as[-–—\s]built/i.test(
+                element.textContent
+            )
+        );
+
+        return matches.length === 1
+            ? matches[0].closest('details')
+            : null;
+    }
+
+    function guard() {
+
+        if (stopped) {
+            throw new Error('Stop requested.');
+        }
+
+        if (location.href !== destination) {
+            throw new Error('HTRA destination changed.');
+        }
+
+        if (!section()) {
+            throw new Error('As-Builts section unavailable.');
+        }
+    }
+
+    // =====================================================
+    // DUPLICATE DETECTION
+    // =====================================================
+
+    function existingTitles() {
+
+        const details = section();
+
+        if (!details) {
+            throw new Error('Open the HTRA asset page.');
+        }
+
+        const toggle = details.querySelector('summary');
+
+        const before = (a, b) =>
+            Boolean(
+                a.compareDocumentPosition(b) &
+                Node.DOCUMENT_POSITION_FOLLOWING
+            );
+
+        const headings = [
+            ...document.querySelectorAll(
+                'h1,h2,h3,h4,h5,h6,[role="heading"],strong,b,div,span'
+            )
+        ].filter(element =>
+
+            !panel?.contains(element) &&
+
+            /^as[-–—\s]builts?\s*(?:\(\d+\)|\d+)?$/i
+                .test(element.textContent.trim()) &&
+
+            before(element, toggle)
+        );
+
+        const heading = headings.at(-1);
+
+        if (!heading) {
+
+            throw new Error(
+                'Cannot identify As-Builts document list.'
+            );
+        }
+
+        const links = [
+            ...document.querySelectorAll('a')
+        ].filter(a =>
+
+            !panel?.contains(a) &&
+
+            /^open\b/i.test(a.textContent.trim()) &&
+
+            before(heading, a) &&
+
+            before(a, toggle)
+        );
+
+        const titles = new Set();
+
+        for (const link of links) {
+
+            let parent = link.parentElement;
+
+            for (
+                let i = 0;
+
+                i < 4 &&
+                parent &&
+                !parent.contains(toggle) &&
+                !parent.contains(heading);
+
+                i++, parent = parent.parentElement
+            ) {
+
+                const openLinks = [
+                    ...parent.querySelectorAll('a')
+                ].filter(a =>
+                    /^open\b/i.test(a.textContent.trim())
+                );
+
+                if (openLinks.length > 1) break;
+
+                (parent.innerText || '')
+                    .split('\n')
+                    .forEach(line => {
+
+                        const key = normalize(line);
+
+                        if (key) titles.add(key);
+                    });
+            }
+        }
+
+        return titles;
+    }
+
+    async function digest(file) {
+
+        if (!crypto.subtle) return null;
+
+        const result = await crypto.subtle.digest(
+            'SHA-256',
+            await file.arrayBuffer()
+        );
+
+        return [...new Uint8Array(result)]
+            .map(v => v.toString(16).padStart(2, '0'))
+            .join('');
+    }
+
+    // =====================================================
+    // PDF COMPRESSION LIBRARIES
+    // =====================================================
+
+    async function libraries() {
+
+        if (librariesCache) return librariesCache;
+
+        log('Loading PDF compression libraries...');
+
+        const pdfjs = await import(
+            CONFIG.PDF_BASE + 'build/pdf.mjs'
+        );
+
+        pdfjs.GlobalWorkerOptions.workerSrc =
+            CONFIG.PDF_BASE + 'build/pdf.worker.mjs';
+
+        const { PDFDocument } = await import(
+            'https://cdn.jsdelivr.net/npm/pdf-lib@1.17.1/dist/pdf-lib.esm.min.js'
+        );
+
+        librariesCache = {
+            pdfjs,
+            PDFDocument
+        };
+
+        return librariesCache;
+    }
+
+    const jpeg = (canvas, quality) =>
+        new Promise((resolve, reject) => {
+
+            canvas.toBlob(
+
+                blob => blob
+
+                    ? resolve(blob)
+
+                    : reject(
+                        new Error('JPEG encoding failed.')
+                    ),
+
+                'image/jpeg',
+
+                quality
+            );
+        });
+
+    async function fitPage(canvas, budget) {
+
+        let blob = await jpeg(canvas, 0.65);
+
+        if (blob.size <= budget) return blob;
+
+        const smaller = document.createElement('canvas');
+
+        let factor = 1;
+
+        try {
+
+            for (let i = 0; i < 6; i++) {
+
+                guard();
+
+                factor *= Math.min(
+                    0.86,
+                    Math.sqrt(budget / blob.size) * 0.79
+                );
+
+                smaller.width = Math.max(
+                    1,
+                    Math.floor(canvas.width * factor)
+                );
+
+                smaller.height = Math.max(
+                    1,
+                    Math.floor(canvas.height * factor)
+                );
+
+                const ctx = smaller.getContext(
+                    '2d',
+                    { alpha: false }
+                );
+
+                ctx.fillStyle = '#ffffff';
+
+                ctx.fillRect(
+                    0, 0,
+                    smaller.width,
+                    smaller.height
+                );
+
+                ctx.imageSmoothingEnabled = true;
+
+                ctx.imageSmoothingQuality = 'high';
+
+                ctx.drawImage(
+                    canvas,
+                    0, 0,
+                    smaller.width,
+                    smaller.height
+                );
+
+                blob = await jpeg(
+                    smaller,
+                    i === 0 ? 0.58 : i < 3 ? 0.48 : 0.35
+                );
+
+                if (blob.size <= budget) return blob;
+            }
+
+            throw new Error(
+                'Unable to fit the PDF page within size budget.'
+            );
+
+        } finally {
+
+            smaller.width = smaller.height = 0;
+        }
+    }
+
+    // =====================================================
+    // AUTOMATIC COMPRESSION BELOW 4 MB
+    // =====================================================
+
+    async function compress(file) {
+
+        if (file.size < CONFIG.MAX_SIZE) {
+            return file;
+        }
+
+        guard();
+
+        const { pdfjs, PDFDocument } =
+            await libraries();
+
+        log(
+            'COMPRESSING: ' +
+            file.name +
+            ' | ' +
+            mb(file.size)
+        );
+
+        const task = pdfjs.getDocument({
+
+            data: new Uint8Array(
+                await file.arrayBuffer()
+            ),
+
+            isEvalSupported: false,
+
+            cMapUrl: CONFIG.PDF_BASE + 'cmaps/',
+
+            cMapPacked: true,
+
+            standardFontDataUrl:
+                CONFIG.PDF_BASE + 'standard_fonts/',
+
+            wasmUrl: CONFIG.PDF_BASE + 'wasm/'
+        });
+
+        try {
+
+            const source = await task.promise;
+
+            const pages = source.numPages;
+
+            const budget =
+                CONFIG.TARGET_SIZE -
+                65536 -
+                pages * 1200;
+
+            if (!pages || budget / pages < 1500) {
+                throw new Error(
+                    'Too many pages for the 4 MB limit.'
+                );
+            }
+
+            const output = await PDFDocument.create();
+
+            let used = 0;
+            let lowQuality = 0;
+
+            for (let i = 1; i <= pages; i++) {
+
+                guard();
+
+                status(
+                    'Compressing page ' +
+                    i +
+                    '/' +
+                    pages +
+                    ' — ' +
+                    file.name
+                );
+
+                const page = await source.getPage(i);
+
+                const original = page.getViewport({
+                    scale: 1
+                });
+
+                const perPage = Math.floor(
+                    (budget - used) / (pages - i + 1)
+                );
+
+                const pixels = Math.min(
+                    4000000,
+                    perPage * 10
+                );
+
+                const scale = Math.min(
+                    200 / 72,
+                    Math.sqrt(
+                        pixels /
+                        (original.width * original.height)
+                    )
+                );
+
+                const viewport = page.getViewport({
+                    scale
+                });
+
+                const canvas =
+                    document.createElement('canvas');
+
+                canvas.width = Math.max(
+                    1,
+                    Math.ceil(viewport.width)
+                );
+
+                canvas.height = Math.max(
+                    1,
+                    Math.ceil(viewport.height)
+                );
+
+                try {
+
+                    await page.render({
+
+                        canvas,
+
+                        canvasContext:
+                            canvas.getContext(
+                                '2d',
+                                { alpha: false }
+                            ),
+
+                        viewport,
+
+                        background: '#fff'
+
+                    }).promise;
+
+                    guard();
+
+                    const imageBlob =
+                        await fitPage(canvas, perPage);
+
+                    used += imageBlob.size;
+
+                    const image =
+                        await output.embedJpg(
+                            await imageBlob.arrayBuffer()
+                        );
+
+                    const dpi = 72 * Math.min(
+                        image.width / original.width,
+                        image.height / original.height
+                    );
+
+                    if (dpi < 85) lowQuality++;
+
+                    output.addPage([
+                        original.width,
+                        original.height
+                    ]).drawImage(image, {
+
+                        x: 0,
+                        y: 0,
+
+                        width: original.width,
+
+                        height: original.height
+                    });
+
+                } finally {
+
+                    canvas.width = canvas.height = 0;
+
+                    page.cleanup();
+                }
+            }
+
+            const bytes = await output.save({
+                useObjectStreams: true
+            });
+
+            if (
+                bytes.length >= CONFIG.MAX_SIZE ||
+                output.getPageCount() !== pages
+            ) {
+                throw new Error(
+                    'Final size or page count validation failed.'
+                );
+            }
+
+            if (lowQuality) {
+
+                log(
+                    'QUALITY WARNING: ' +
+                    lowQuality +
+                    ' pages below 85 DPI.'
+                );
+            }
+
+            log(
+                'COMPRESSED: ' +
+                mb(file.size) +
+                ' → ' +
+                mb(bytes.length)
+            );
+
+            return new File(
+                [bytes],
+                file.name,
+                { type: 'application/pdf' }
+            );
+
+        } finally {
+
+            await task.destroy();
+        }
+    }
+
+    // =====================================================
+    // AUTOMATIC HTRA UPLOAD
+    // =====================================================
+
+    async function upload(file, title) {
+
+        guard();
+
+        if (file.size >= CONFIG.MAX_SIZE) {
+            throw new Error('PDF exceeds 4 MB.');
+        }
+
+        if (existingTitles().has(normalize(title))) {
+            return 'duplicate';
+        }
+
+        let details = section();
+
+        details.open = true;
+
+        await sleep(400);
+
+        guard();
+
+        details = section();
+
+        const files = details.querySelectorAll(
+            'input[type="file"]'
+        );
+
+        const titles = details.querySelectorAll(
+            'input[name="title"],input[id*="title" i],input[placeholder*="title" i]'
+        );
+
+        if (files.length !== 1 || titles.length !== 1) {
+            throw new Error(
+                'HTRA upload fields not uniquely identified.'
+            );
+        }
+
+        const input = files[0];
+
+        const titleInput = titles[0];
+
+        const setter = Object.getOwnPropertyDescriptor(
+            HTMLInputElement.prototype,
+            'value'
+        ).set;
+
+        setter.call(titleInput, title);
+
+        titleInput.dispatchEvent(
+            new Event('input', { bubbles: true })
+        );
+
+        titleInput.dispatchEvent(
+            new Event('change', { bubbles: true })
+        );
+
+        const transfer = new DataTransfer();
+
+        transfer.items.add(file);
+
+        input.files = transfer.files;
+
+        input.dispatchEvent(
+            new Event('input', { bubbles: true })
+        );
+
+        input.dispatchEvent(
+            new Event('change', { bubbles: true })
+        );
+
+        await sleep(500);
+
+        guard();
+
+        const live = section();
+
+        const liveFiles = live.querySelectorAll(
+            'input[type="file"]'
+        );
+
+        const liveTitles = live.querySelectorAll(
+            'input[name="title"],input[id*="title" i],input[placeholder*="title" i]'
+        );
+
+        if (
+            liveFiles.length !== 1 ||
+            liveTitles.length !== 1 ||
+            liveTitles[0].value !== title ||
+            liveFiles[0].files?.length !== 1 ||
+            liveFiles[0].files[0].name !== file.name ||
+            liveFiles[0].files[0].size !== file.size
+        ) {
+            throw new Error('Upload form changed.');
+        }
+
+        const buttons = [
+            ...live.querySelectorAll(
+                'button,input[type="submit"]'
+            )
+        ].filter(button =>
+
+            !button.disabled &&
+
+            /^(upload|save|add|submit)\b/i.test(
+                (button.textContent || button.value || '').trim()
+            )
+        );
+
+        if (buttons.length !== 1) {
+            throw new Error(
+                'Upload button not uniquely identified.'
+            );
+        }
+
+        if (existingTitles().has(normalize(title))) {
+            return 'duplicate';
+        }
+
+        log(
+            'UPLOADING: ' +
+            title +
+            ' | ' +
+            mb(file.size)
+        );
+
+        buttons[0].click();
+
+        const start = Date.now();
+
+        while (
+            Date.now() - start < CONFIG.UPLOAD_TIMEOUT
+        ) {
+
+            await sleep(750);
+
+            if (location.href !== destination) {
+                throw new Error(
+                    'Destination changed after submission.'
+                );
+            }
+
+            try {
+
+                if (
+                    existingTitles().has(normalize(title))
+                ) {
+                    return 'uploaded';
+                }
+
+            } catch {}
+        }
+
+        throw new Error(
+            'Upload not verified. Check HTRA before retrying.'
+        );
+    }
+
+    // =====================================================
+    // BULK TRANSFER - SHAREPOINT AND LOCAL
+    // =====================================================
+
+    async function runQueue() {
+
+        if (running || searching) return;
+
+        const selected = rows.filter(
+            item => item.selected
+        );
+
+        if (!selected.length) {
+
+            status('Select at least one PDF.');
+
+            return;
+        }
+
+        try {
+
+            if (!section()) {
+
+                throw new Error(
+                    'Open the HTRA As-Builts section.'
+                );
+            }
+
+            existingTitles();
+
+            destination = location.href;
+
+            const remote = selected.filter(
+                item => item.source === 'SHAREPOINT'
+            );
+
+            if (remote.length) {
+
+                const spec = structure($('code').value);
+
+                if (
+                    remote.some(
+                        item => item.structure !== spec.code
+                    )
+                ) {
+                    throw new Error(
+                        'SharePoint search changed. Search again.'
+                    );
+                }
+            }
+
+        } catch (error) {
+
+            status(error.message);
+
+            log(error.message);
+
+            return;
+        }
+
+        running = true;
+        stopped = false;
+
+        renderRows();
+
+        const seenTitles = new Set();
+
+        const seenHashes = new Set();
+
+        const stats = {
+
+            uploaded: 0,
+            compressed: 0,
+            duplicates: 0,
+            errors: 0,
+            processed: 0
+        };
+
+        function update() {
+
+            $('progress').value =
+                stats.processed / selected.length * 100;
+
+            $('stats').textContent =
+
+                'Uploaded: ' + stats.uploaded +
+
+                ' | Compressed: ' + stats.compressed +
+
+                ' | Duplicates: ' + stats.duplicates +
+
+                ' | Errors: ' + stats.errors +
+
+                ' | Pending: ' +
+                (selected.length - stats.processed);
+        }
+
+        update();
+
+        log('START: ' + selected.length + ' PDFs');
+
+        log('DESTINATION: ' + destination);
+
+        try {
+
+            for (const item of selected) {
+
+                if (stopped) break;
+
+                guard();
+
+                status(
+                    'Processing ' +
+                    (stats.processed + 1) +
+                    '/' +
+                    selected.length +
+                    ' — ' +
+                    item.name
+                );
+
+                const key = normalize(item.title);
+
+                if (
+                    seenTitles.has(key) ||
+                    existingTitles().has(key)
+                ) {
+
+                    stats.duplicates++;
+
+                    stats.processed++;
+
+                    item.result = 'Duplicate title';
+
+                    item.selected = false;
+
+                    log('DUPLICATE TITLE: ' + item.name);
+
+                    update();
+
+                    continue;
+                }
+
+                let file;
+                let hash;
+
+                try {
+
+                    log(
+                        item.source +
+                        ' | ' +
+                        item.name
+                    );
+
+                    const original =
+                        item.local || await download(item);
+
+                    guard();
+
+                    if (!(await validPDF(original))) {
+                        throw new Error('Invalid PDF.');
+                    }
+
+                    hash = await digest(original);
+
+                    if (hash && seenHashes.has(hash)) {
+
+                        stats.duplicates++;
+
+                        stats.processed++;
+
+                        item.result = 'Duplicate content';
+
+                        item.selected = false;
+
+                        log(
+                            'DUPLICATE CONTENT: ' +
+                            item.name
+                        );
+
+                        update();
+
+                        continue;
+                    }
+
+                    file = await compress(original);
+
+                    guard();
+
+                    if (file.size >= CONFIG.MAX_SIZE) {
+                        throw new Error(
+                            'PDF still exceeds 4 MB.'
+                        );
+                    }
+
+                    if (file !== original) {
+                        stats.compressed++;
+                    }
+
+                } catch (error) {
+
+                    if (stopped) break;
+
+                    stats.errors++;
+
+                    stats.processed++;
+
+                    item.result = 'Error: ' + error.message;
+
+                    log(
+                        'FILE ERROR: ' +
+                        item.name +
+                        ' — ' +
+                        error.message
+                    );
+
+                    update();
+
+                    continue;
+                }
+
+                try {
+
+                    const result = await upload(
+                        file,
+                        item.title
+                    );
+
+                    if (result === 'duplicate') {
+
+                        stats.duplicates++;
+
+                        item.result = 'Duplicate';
+
+                        log('DUPLICATE: ' + item.name);
+
+                    } else {
+
+                        stats.uploaded++;
+
+                        item.result =
+                            'Uploaded · ' + mb(file.size);
+
+                        seenTitles.add(key);
+
+                        if (hash) seenHashes.add(hash);
+
+                        log(
+                            'SUCCESS: ' +
+                            item.name +
+                            ' | ' +
+                            mb(file.size)
+                        );
+                    }
+
+                    item.selected = false;
+
+                    stats.processed++;
+
+                    update();
+
+                    await sleep(350);
+
+                } catch (error) {
+
+                    if (
+                        stopped &&
+                        error.message === 'Stop requested.'
+                    ) break;
+
+                    stats.errors++;
+
+                    stats.processed++;
+
+                    item.result = 'Check HTRA: ' + error.message;
+
+                    log(
+                        'UPLOAD ERROR: ' +
+                        item.name +
+                        ' — ' +
+                        error.message
+                    );
+
+                    update();
+
+                    break;
+                }
+            }
+
+        } catch (error) {
+
+            log('QUEUE ERROR: ' + error.message);
+
+        } finally {
+
+            running = false;
+
+            update();
+
+            renderRows();
+
+            for (
+                const pending of selected.slice(stats.processed)
+            ) {
+
+                log(
+                    'PENDING: ' +
+                    pending.name +
+                    ' — ' +
+                    (stopped ? 'Stopped by user' : 'Queue halted')
+                );
+            }
+
+            status(
+                stopped
+
+                    ? 'Process stopped.'
+
+                    : stats.processed === selected.length
+
+                        ? 'Process finished.'
+
+                        : 'Queue halted. Check report.'
+            );
+
+            log(
+                'FINAL REPORT: ' +
+                JSON.stringify(stats)
+            );
+        }
+    }
+
+    // =====================================================
+    // FILE LIST AND CONTROLS
+    // =====================================================
+
+    function controls() {
+
+        const busy = running || searching;
+
+        for (const id of [
+
+            'search',
+            'code',
+            'all',
+            'none',
+            'local',
+            'browse',
+            'clearLocal',
+            'clearSharePoint',
+            'clearAll'
+
+        ]) {
+
+            if ($(id)) $(id).disabled = busy;
+        }
+
+        if ($('upload')) {
+
+            $('upload').disabled =
+
+                busy ||
+
+                !rows.some(item => item.selected) ||
+
+                !section();
+        }
+
+        if ($('stop')) {
+
+            $('stop').disabled = !busy;
+        }
+
+        if ($('count')) {
+
+            $('count').textContent =
+
+                rows.filter(item => item.selected).length +
+
+                ' / ' +
+
+                rows.length +
+
+                ' selected';
+        }
+
+        if ($('localCount')) {
+
+            $('localCount').textContent =
+
+                rows.filter(
+                    item => item.source === 'LOCAL'
+                ).length +
+
+                ' local files';
+        }
+
+        if ($('spCount')) {
+
+            $('spCount').textContent =
+
+                rows.filter(
+                    item => item.source === 'SHAREPOINT'
+                ).length +
+
+                ' SharePoint files';
+        }
+
+        if ($('destination')) {
+
+            $('destination').textContent = section()
+
+                ? 'HTRA As-Builts form detected'
+
+                : 'Open an HTRA asset with Add an as-built';
+
+            $('destination').style.color = section()
+
+                ? '#087c72'
+
+                : '#b45309';
+        }
+    }
+
+    function renderRows() {
+
+        const list = $('results');
+
+        list.replaceChildren();
+
+        let existing = new Set();
+
+        try {
+            existing = existingTitles();
+        } catch {}
+
+        if (!rows.length) {
+
+            const empty = document.createElement('div');
+
+            empty.style.cssText =
+                'padding:16px;color:#64748b;text-align:center;';
+
+            empty.textContent =
+                'No files added yet.';
+
+            list.appendChild(empty);
+        }
+
+        for (const item of rows) {
+
+            const label = document.createElement('label');
+
+            label.className = 'mrdc-file';
+
+            const checkbox =
+                document.createElement('input');
+
+            checkbox.type = 'checkbox';
+
+            checkbox.checked = item.selected;
+
+            checkbox.disabled = running || searching;
+
+            checkbox.onchange = () => {
+
+                item.selected = checkbox.checked;
+
+                controls();
+            };
+
+            const info = document.createElement('div');
+
+            const name = document.createElement('strong');
+
+            name.textContent = item.name;
+
+            const description =
+                document.createElement('small');
+
+            const duplicate =
+                existing.has(normalize(item.title));
+
+            description.textContent =
+
+                item.source +
+
+                ' | ' +
+
+                mb(item.size) +
+
+                (duplicate ? ' | POSSIBLE DUPLICATE' : '') +
+
+                (item.size >= CONFIG.MAX_SIZE
+                    ? ' | AUTO COMPRESSION'
+                    : '');
+
+            const path = document.createElement('small');
+
+            path.textContent =
+                item.path || 'Local computer';
+
+            const result = document.createElement('small');
+
+            result.textContent = item.result || '';
+
+            result.style.color =
+
+                item.result?.startsWith('Uploaded')
+
+                    ? '#087c72'
+
+                    : '#b45309';
+
+            if (duplicate) {
+
+                description.style.color = '#bd6500';
+            }
+
+            info.append(
+                name,
+                description,
+                path,
+                result
+            );
+
+            label.append(checkbox, info);
+
+            list.appendChild(label);
+        }
+
+        controls();
+    }
+
+    // =====================================================
+    // MAIN INTERFACE V4
+    // =====================================================
+
+    function openPanel() {
+
+        if (panel?.isConnected) {
+
+            panel.style.display = 'flex';
+
+            if (maximized) {
+
+                applyGeometry({
+                    left: 8,
+                    top: 8,
+                    width: innerWidth - 16,
+                    height: innerHeight - 16
+                });
+
+            } else {
+
+                applyGeometry(loadGeometry());
+            }
+
+            return;
+        }
+
+        panel = document.createElement('div');
+
+        panel.id = 'mrdc-v4';
+
+        panel.innerHTML = `
+
+        <style>
+
+        #mrdc-v4 {
+            position: fixed;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+            background: #ffffff;
+            color: #183247;
+            border: 1px solid #b6c6d2;
+            border-radius: 12px;
+            box-shadow: 0 12px 42px #0003;
+            z-index: 2147483646;
+            font: 14px Arial, sans-serif;
+            box-sizing: border-box;
+        }
+
+        #mrdc-v4 * {
+            box-sizing: border-box;
+        }
+
+        #mrdc-v4 .mrdc-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            background: #18374e;
+            color: white;
+            padding: 12px;
+            cursor: move;
+            user-select: none;
+            touch-action: none;
+            flex-shrink: 0;
+        }
+
+        #mrdc-v4 .mrdc-header strong {
+            color: white;
+            font-size: 14px;
+        }
+
+        #mrdc-v4 .window-buttons {
+            display: flex;
+            gap: 5px;
+            flex-shrink: 0;
+        }
+
+        #mrdc-v4 .window-buttons button {
+            background: #ffffff20;
+            color: white;
+            border: 1px solid #ffffff45;
+            width: 30px;
+            height: 30px;
+            padding: 0;
+            font-size: 19px;
+        }
+
+        #mrdc-v4 .window-buttons button:hover {
+            background: #ffffff40;
+        }
+
+        #mrdc-v4 .mrdc-content {
+            flex: 1;
+            min-height: 0;
+            overflow: auto;
+            padding: 15px 15px 28px;
+            background: white;
+        }
+
+        #mrdc-v4 .source-section {
+            border: 1px solid #dce5eb;
+            border-radius: 10px;
+            padding: 13px;
+            margin-bottom: 12px;
+            background: #ffffff;
+        }
+
+        #mrdc-v4 .section-title {
+            font-weight: bold;
+            color: #18374e;
+            font-size: 15px;
+            margin-bottom: 8px;
+        }
+
+        #mrdc-v4 button {
+            padding: 9px 12px;
+            border-radius: 7px;
+            border: 1px solid #bbcad5;
+            background: white;
+            color: #18374e;
+            cursor: pointer;
+            font: 13px Arial, sans-serif;
+        }
+
+        #mrdc-v4 button:hover {
+            background: #edf4f7;
+        }
+
+        #mrdc-v4 button.primary {
+            background: #087c72;
+            color: white;
+            border-color: #087c72;
+            font-weight: bold;
+        }
+
+        #mrdc-v4 button.primary:hover {
+            background: #05645c;
+        }
+
+        #mrdc-v4 button.local-button {
+            background: #245a91;
+            color: white;
+            border-color: #245a91;
+            font-weight: bold;
+        }
+
+        #mrdc-v4 button.stop {
+            color: #b42318;
+            border-color: #e2a9a4;
+        }
+
+        #mrdc-v4 button:disabled {
+            opacity: .45;
+            cursor: not-allowed;
+        }
+
+        #mrdc-v4 input[type=text] {
+            display: block;
+            width: 100%;
+            padding: 11px;
+            background: white;
+            color: #18374e;
+            border: 1px solid #bccbd5;
+            border-radius: 7px;
+            font-size: 15px;
+            margin-top: 6px;
+        }
+
+        #mrdc-v4 .mrdc-actions {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 7px;
+            margin: 10px 0;
+        }
+
+        #mrdc-v4 .dropzone {
+            border: 2px dashed #9ab7ce;
+            background: #f4f8fc;
+            border-radius: 10px;
+            padding: 18px 10px;
+            text-align: center;
+            transition: background .2s;
+        }
+
+        #mrdc-v4 .dropzone.drag-active {
+            border-color: #087c72;
+            background: #d9f5ec;
+        }
+
+        #mrdc-v4 .dropzone p {
+            margin: 0 0 10px;
+            color: #49647c;
+            font-size: 13px;
+        }
+
+        #mrdc-v4 .mrdc-file {
+            display: flex;
+            align-items: flex-start;
+            gap: 10px;
+            padding: 11px 8px;
+            border-bottom: 1px solid #e1e8ed;
+            overflow-wrap: anywhere;
+            cursor: pointer;
+            color: #18374e;
+        }
+
+        #mrdc-v4 .mrdc-file:hover {
+            background: #edf8f6;
+        }
+
+        #mrdc-v4 .mrdc-file div {
+            min-width: 0;
+        }
+
+        #mrdc-v4 .mrdc-file small {
+            display: block;
+            margin-top: 4px;
+            color: #627587;
+            font-size: 11px;
+            line-height: 1.5;
+        }
+
+        #mrdc-v4 input[type=checkbox] {
+            flex-shrink: 0;
+            width: 16px;
+            height: 16px;
+            accent-color: #087c72;
+        }
+
+        #mrdc-v4 [data-id=results] {
+            border: 1px solid #dce5eb;
+            border-radius: 8px;
+            overflow: auto;
+            max-height: 38vh;
+        }
+
+        #mrdc-v4 [data-id=status] {
+            margin: 12px 0;
+            overflow-wrap: anywhere;
+            color: #354e62;
+        }
+
+        #mrdc-v4 [data-id=stats] {
+            font-size: 12px;
+            color: #18374e;
+            line-height: 1.6;
+        }
+
+        #mrdc-v4 progress {
+            width: 100%;
+            height: 16px;
+            accent-color: #087c72;
+        }
+
+        #mrdc-v4 pre {
+            overflow: auto;
+            max-height: 180px;
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+            background: #f2f6f8;
+            color: #1c3649;
+            padding: 10px;
+            border-radius: 6px;
+            font: 11px monospace;
+        }
+
+        #mrdc-v4 .resize-handle {
+            position: absolute;
+            right: 0;
+            bottom: 0;
+            width: 28px;
+            height: 28px;
+            cursor: nwse-resize;
+            touch-action: none;
+            user-select: none;
+            z-index: 10;
+            background: linear-gradient(
+                135deg,
+                transparent 45%,
+                #087c72 45%,
+                #087c72 51%,
+                transparent 51%,
+                transparent 62%,
+                #087c72 62%,
+                #087c72 68%,
+                transparent 68%,
+                transparent 78%,
+                #087c72 78%,
+                #087c72 84%,
+                transparent 84%
+            );
+        }
+
+        </style>
+
+        <div class="mrdc-header" data-id="header">
+
+            <strong>MRDC · Document Manager V4</strong>
+
+            <div class="window-buttons">
+
+                <button
+                    type="button"
+                    data-id="reset"
+                    title="Reset window">↺</button>
+
+                <button
+                    type="button"
+                    data-id="maximize"
+                    title="Maximize / Restore">□</button>
+
+                <button
+                    type="button"
+                    data-id="hide"
+                    title="Minimize">−</button>
+
+            </div>
+
+        </div>
+
+        <div class="mrdc-content">
+
+            <div class="source-section">
+
+                <div class="section-title">
+                    SharePoint
+                </div>
+
+                <div style="font-size:12px;color:#64748b">
+                    Operations & Maintenance
+                </div>
+
+                <input
+                    type="text"
+                    data-id="code"
+                    value=""
+                    placeholder="Enter structure code or search term"
+                    autocomplete="off">
+
+                <div class="mrdc-actions">
+
+                    <button
+                        type="button"
+                        class="primary"
+                        data-id="search">
+                        Search SharePoint
+                    </button>
+
+                    <button
+                        type="button"
+                        data-id="open">
+                        Open SharePoint
+                    </button>
+
+                    <button
+                        type="button"
+                        data-id="clearSharePoint">
+                        Clear
+                    </button>
+
+                </div>
+
+                <small data-id="spCount">
+                    0 SharePoint files
+                </small>
+
+            </div>
+
+            <div class="source-section">
+
+                <div class="section-title">
+                    Local Computer
+                </div>
+
+                <div class="dropzone" data-id="dropzone">
+
+                    <p>
+                        Drag and drop PDF files here
+                    </p>
+
+                    <button
+                        type="button"
+                        class="local-button"
+                        data-id="browse">
+                        Browse Computer
+                    </button>
+
+                    <input
+                        type="file"
+                        data-id="local"
+                        accept=".pdf,application/pdf"
+                        multiple
+                        style="display:none">
+
+                </div>
+
+                <div class="mrdc-actions">
+
+                    <small data-id="localCount">
+                        0 local files
+                    </small>
+
+                    <button
+                        type="button"
+                        data-id="clearLocal">
+                        Clear local files
+                    </button>
+
+                </div>
+
+            </div>
+
+            <div style="
+                color:#087c72;
+                font-size:12px;
+                font-weight:bold;
+                margin-bottom:8px;
+            ">
+                Auto compression &lt; 4 MB
+                · Duplicate protection ON
+            </div>
+
+            <div
+                data-id="destination"
+                style="font-size:12px;font-weight:bold">
+            </div>
+
+            <div data-id="status" role="status">
+                Ready to upload documents.
+            </div>
+
+            <div class="section-title">
+                Upload Queue
+            </div>
+
+            <div class="mrdc-actions">
+
+                <button type="button" data-id="all">
+                    Select all
+                </button>
+
+                <button type="button" data-id="none">
+                    Deselect all
+                </button>
+
+                <button type="button" data-id="clearAll">
+                    Clear queue
+                </button>
+
+                <span data-id="count">
+                    0 / 0 selected
+                </span>
+
+            </div>
+
+            <div data-id="results"></div>
+
+            <div class="mrdc-actions">
+
+                <button
+                    type="button"
+                    class="primary"
+                    data-id="upload">
+                    Upload selected PDFs
+                </button>
+
+                <button
+                    type="button"
+                    class="stop"
+                    data-id="stop">
+                    Stop
+                </button>
+
+                <button
+                    type="button"
+                    data-id="report">
+                    Save report
+                </button>
+
+            </div>
+
+            <progress
+                data-id="progress"
+                value="0"
+                max="100">
+            </progress>
+
+            <p data-id="stats"></p>
+
+            <pre data-id="log"></pre>
+
+        </div>
+
+        <div
+            class="resize-handle"
+            data-id="resize"
+            title="Drag to resize">
+        </div>
+
+        `;
+
+        document.body.appendChild(panel);
+
+        applyGeometry(loadGeometry());
+
+        enableWindowControls();
+
+        setupLocalUpload();
+
+        // =================================================
+        // BUTTON EVENTS
+        // =================================================
+
+        $('hide').onclick = minimizeWindow;
+
+        $('maximize').onclick = maximizeWindow;
+
+        $('reset').onclick = resetWindow;
+
+        $('search').onclick = searchSharePoint;
+
+        $('upload').onclick = runQueue;
+
+        $('report').onclick = saveReport;
+
+        $('stop').onclick = () => {
+
+            stopped = true;
+
+            activeRequest?.abort();
+
+            log('Stop requested.');
+        };
+
+        $('all').onclick = () => {
+
+            rows.forEach(item => item.selected = true);
+
+            renderRows();
+        };
+
+        $('none').onclick = () => {
+
+            rows.forEach(item => item.selected = false);
+
+            renderRows();
+        };
+
+        $('clearSharePoint').onclick = () => {
+
+            rows = rows.filter(
+                item => item.source !== 'SHAREPOINT'
+            );
+
+            $('code').value = '';
+
+            renderRows();
+
+            status('SharePoint results cleared.');
+        };
+
+        $('clearAll').onclick = () => {
+
+            rows = [];
+
+            $('local').value = '';
+
+            $('progress').value = 0;
+
+            $('stats').textContent = '';
+
+            renderRows();
+
+            status('Upload queue cleared.');
+        };
+
+        $('code').onkeydown = event => {
+
+            if (event.key === 'Enter') {
+                searchSharePoint();
+            }
+        };
+
+        $('code').oninput = () => {
+
+            if (running || searching) return;
+
+            rows = rows.filter(
+                item => item.source === 'LOCAL'
+            );
+
+            renderRows();
+
+            status('Ready to search SharePoint.');
+        };
+
+        $('open').onclick = () => {
+
+            const url = new URL(
+                SITE + '/Documents/Forms/AllItems.aspx'
+            );
+
+            url.searchParams.set('view', '7');
+
+            url.searchParams.set(
+                'id',
+                CONFIG.LIBRARY
+            );
+
+            const query = $('code').value.trim();
+
+            if (query) {
+                url.searchParams.set('q', query);
+            }
+
+            url.searchParams.set(
+                'viewid',
+                '3b596883-38db-46ce-a1cd-2d492d64980d'
+            );
+
+            window.open(
+                url.href,
+                '_blank',
+                'noopener,noreferrer'
+            );
+        };
+
+        renderRows();
+
+        log('MRDC V4 ready.');
+    }
+
+    // =====================================================
+    // INITIALIZATION
+    // =====================================================
+
+    function init() {
+
+        if (
+            document.getElementById('mrdc-v4-launcher')
+        ) return;
+
+        const button = document.createElement('button');
+
+        button.id = 'mrdc-v4-launcher';
+
+        button.type = 'button';
+
+        button.textContent = 'MRDC · Upload PDFs';
+
+        button.style.cssText = `
+
+            position: fixed;
+
+            right: 18px;
+            bottom: 18px;
+
+            z-index: 2147483645;
+
+            background: #087c72;
+
+            color: #ffffff;
+
+            border: 0;
+
+            border-radius: 9px;
+
+            padding: 13px 18px;
+
+            font: bold 14px Arial;
+
+            cursor: pointer;
+
+            box-shadow: 0 5px 18px #0003;
+        `;
+
+        button.onclick = openPanel;
+
+        document.body.appendChild(button);
+
+        GM_registerMenuCommand(
+            'Open MRDC Integration V4',
+            openPanel
+        );
+
+        unsafeWindow.mrdcIntegration = openPanel;
+
+        unsafeWindow.resetMRDCWindow = () => {
+
+            openPanel();
+
+            resetWindow();
+        };
+
+        unsafeWindow.localUpload = () => {
+
+            openPanel();
+
+            if (!running && !searching) {
+                $('local').click();
+            }
+        };
+
+        setInterval(() => {
+
+            if (
+                panel?.isConnected &&
+                !running &&
+                !searching
+            ) {
+
+                controls();
+            }
+
+        }, 1500);
+
+        console.log(
+            'MRDC SharePoint + Local Computer V4 ready.'
+        );
+    }
+
+    init();
+
+})();
